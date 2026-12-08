@@ -1,0 +1,289 @@
+// Clash Verge Rev 全局扩展脚本（优化版）
+// 1. 若订阅使用 proxy-providers，设置 40 分钟 (2400s) 更新一次 + 1 分钟健康检查
+// 2. 创建「⚡ 自动最低延迟」组：每 60s 非懒惰测速、校验 HTTP 204、1 次失败即剔除、20ms 容差防抖动
+// 3. 通用代理选择组统一收口到「⚡ 自动最低延迟」，彻底摆脱历史 selected / fixed 锁死
+// 4. 地区分组（香港/日本/美国等）原地转为按各自节点自动测速；直连/拦截/AI 流媒体分组保持规则域安全
+
+const SUB_UPDATE_INTERVAL_SECONDS = 40 * 60; // proxy-provider 更新间隔：40 分钟
+const HEALTH_CHECK_INTERVAL_SECONDS = 60;    // 自测间隔：1 分钟
+const TEST_URL = 'https://www.gstatic.com/generate_204';
+const EXPECTED_STATUS = '204';               // 防止失效节点返回 200/302/403 假低延迟
+const TEST_TIMEOUT_MS = 4000;
+const TOLERANCE_MS = 20;                     // 20ms 防抖动容差；想严格 1ms 也切可改为 0
+const MAX_FAILED_TIMES = 1;                  // 单次测速失败即切换，避免死节点多等 1 分钟
+const AUTO_GROUP_NAME = '⚡ 自动最低延迟';
+
+// true：通用代理组（如「节点选择」「漏网之鱼」「Proxy」）仅指向「⚡ 自动最低延迟」，
+//       彻底防止 Clash Verge Rev 启动/重载时将历史节点 fixed 写回（推荐保持 true）
+const STRICT_AUTO_WRAPPER = true;
+
+// true：把地区分组（如「🇭🇰 香港」「🇺🇸 美国」）也转为组内 1 分钟自动选最低延迟
+const AUTO_OPTIMIZE_REGION_GROUPS = true;
+
+const BUILTIN_POLICIES = new Set([
+  'DIRECT',
+  'REJECT',
+  'REJECT-DROP',
+  'PASS',
+  'PASS-RULE',
+]);
+
+// 过滤信息展示节点、维护/失效提示节点
+const INVALID_NODE_REGEX =
+  /剩余流量|距离下次|套餐到期|过期时间|到期时间|重置时间|官方网址|官网|网址|邀请|电报|群组|公告|客服|维护|失联|不可用|Traffic|Expire|Reset|Website/i;
+
+// 地区分组识别：只允许在自身节点池内测速，不混入其它地区节点
+const REGION_GROUP_REGEX =
+  /香港|HK|Hong\s*Kong|台湾|TW|Taiwan|日本|JP|Japan|新加坡|SG|Singapore|狮城|美国|US|America|States|韩国|KR|Korea|英国|UK|德国|DE|法国|FR|加拿大|CA|澳洲|澳大利亚|AU|俄|RU|印度|IN|土耳其|TR|阿根廷|AR|马来|MY|泰国|TH|越南|VN|欧洲|美洲|亚太/i;
+
+// AI 与流媒体等对出口地区敏感的分组：保持原有候选范围，不强行注入全节点
+const SENSITIVE_SERVICE_REGEX =
+  /OpenAI|ChatGPT|GPT|Claude|Gemini|Copilot|AI|Netflix|Disney|Hulu|HBO|TikTok|Spotify|Emby|Bilibili|Bahamut|动画疯/i;
+
+function isValidProxyName(name) {
+  return (
+    typeof name === 'string' &&
+    name.trim() !== '' &&
+    !BUILTIN_POLICIES.has(name) &&
+    !INVALID_NODE_REGEX.test(name)
+  );
+}
+
+function uniqueStrings(list) {
+  const seen = new Set();
+  const result = [];
+  for (const item of list) {
+    if (typeof item === 'string' && !seen.has(item)) {
+      seen.add(item);
+      result.push(item);
+    }
+  }
+  return result;
+}
+
+function tuneAutoGroupProps(group) {
+  group.url = TEST_URL;
+  group['expected-status'] = EXPECTED_STATUS;
+  group.interval = HEALTH_CHECK_INTERVAL_SECONDS;
+  group.timeout = TEST_TIMEOUT_MS;
+  group.lazy = false;
+  group['max-failed-times'] = MAX_FAILED_TIMES;
+  if (group.type === 'url-test') {
+    group.tolerance = TOLERANCE_MS;
+  }
+}
+
+function cleanGroupMembers(group) {
+  if (!Array.isArray(group.proxies)) return;
+  const cleaned = uniqueStrings(
+    group.proxies.filter(
+      (name) =>
+        typeof name === 'string' &&
+        !BUILTIN_POLICIES.has(name) &&
+        !INVALID_NODE_REGEX.test(name),
+    ),
+  );
+  if (cleaned.length > 0) {
+    group.proxies = cleaned;
+  }
+}
+
+function findMainGroupName(groups, rules) {
+  if (Array.isArray(rules)) {
+    for (let i = rules.length - 1; i >= 0; i--) {
+      const rule = rules[i];
+      if (typeof rule !== 'string') continue;
+      const parts = rule.split(',').map((s) => s.trim());
+      if (parts.length >= 2) {
+        const type = parts[0].toUpperCase();
+        if (type === 'MATCH' || type === 'FINAL') {
+          const target = parts[1];
+          if (target && !BUILTIN_POLICIES.has(target)) {
+            return target;
+          }
+        }
+      }
+    }
+  }
+  for (const group of groups) {
+    if (!group || typeof group !== 'object') continue;
+    if (group.name === 'GLOBAL' || group.name === AUTO_GROUP_NAME) continue;
+    if (group.type !== 'select') continue;
+    const first = Array.isArray(group.proxies) ? group.proxies[0] : undefined;
+    if (!BUILTIN_POLICIES.has(first)) {
+      return group.name;
+    }
+  }
+  return null;
+}
+
+function main(config, profileName) {
+  if (!config || typeof config !== 'object') {
+    return config;
+  }
+
+  // 1. 处理 proxy-providers：40 分钟拉取更新 + 1 分钟健康检查
+  const providers =
+    config['proxy-providers'] && typeof config['proxy-providers'] === 'object'
+      ? config['proxy-providers']
+      : null;
+  const providerNames = providers ? Object.keys(providers) : [];
+
+  if (providers) {
+    for (const key of providerNames) {
+      const provider = providers[key];
+      if (!provider || typeof provider !== 'object') continue;
+      if (provider.type === 'http' || provider.url) {
+        provider.interval = SUB_UPDATE_INTERVAL_SECONDS;
+      }
+      provider['health-check'] = {
+        ...(provider['health-check'] && typeof provider['health-check'] === 'object'
+          ? provider['health-check']
+          : {}),
+        enable: true,
+        url: TEST_URL,
+        'expected-status': EXPECTED_STATUS,
+        interval: HEALTH_CHECK_INTERVAL_SECONDS,
+        timeout: TEST_TIMEOUT_MS,
+        lazy: false,
+      };
+    }
+  }
+
+  // 2. 收集有效节点
+  const rawProxies = Array.isArray(config.proxies) ? config.proxies : [];
+  let validProxyNames = uniqueStrings(
+    rawProxies
+      .map((p) => (p && typeof p === 'object' ? p.name : p))
+      .filter(isValidProxyName),
+  );
+  if (validProxyNames.length === 0 && rawProxies.length > 0) {
+    validProxyNames = uniqueStrings(
+      rawProxies
+        .map((p) => (p && typeof p === 'object' ? p.name : p))
+        .filter((name) => typeof name === 'string' && !BUILTIN_POLICIES.has(name)),
+    );
+  }
+
+  if (validProxyNames.length === 0 && providerNames.length === 0) {
+    return config;
+  }
+
+  const groups = Array.isArray(config['proxy-groups'])
+    ? config['proxy-groups'].filter((g) => g && typeof g === 'object' && g.name)
+    : [];
+  const mainGroupName = findMainGroupName(groups, config.rules);
+
+  // 3. 创建/更新「⚡ 自动最低延迟」组
+  const autoGroup = {
+    name: AUTO_GROUP_NAME,
+    type: 'url-test',
+    url: TEST_URL,
+    'expected-status': EXPECTED_STATUS,
+    interval: HEALTH_CHECK_INTERVAL_SECONDS,
+    tolerance: TOLERANCE_MS,
+    timeout: TEST_TIMEOUT_MS,
+    lazy: false,
+    'max-failed-times': MAX_FAILED_TIMES,
+  };
+  if (validProxyNames.length > 0) {
+    autoGroup.proxies = [...validProxyNames];
+  }
+  if (providerNames.length > 0) {
+    autoGroup.use = [...providerNames];
+  }
+
+  const existingAutoIdx = groups.findIndex((g) => g.name === AUTO_GROUP_NAME);
+  if (existingAutoIdx >= 0) {
+    groups[existingAutoIdx] = {
+      ...groups[existingAutoIdx],
+      ...autoGroup,
+    };
+  } else {
+    const mainIdx = mainGroupName
+      ? groups.findIndex((g) => g.name === mainGroupName)
+      : -1;
+    if (mainIdx >= 0) {
+      groups.splice(mainIdx + 1, 0, autoGroup);
+    } else {
+      groups.unshift(autoGroup);
+    }
+  }
+
+  // 4. 按分组职责分类优化
+  for (const group of groups) {
+    if (group.name === AUTO_GROUP_NAME || group.name === 'GLOBAL') {
+      continue;
+    }
+
+    // 4a. 已有 url-test / fallback 组：统一升级为 1 分钟非懒惰 + 204 校验
+    if (group.type === 'url-test' || group.type === 'fallback') {
+      tuneAutoGroupProps(group);
+      cleanGroupMembers(group);
+      continue;
+    }
+
+    if (group.type !== 'select') {
+      continue;
+    }
+
+    const firstProxy = Array.isArray(group.proxies) ? group.proxies[0] : undefined;
+    // 4b. 直连/拦截优先的分组（如「全球直连」「广告拦截」「苹果直连」）：保持原样
+    if (BUILTIN_POLICIES.has(firstProxy)) {
+      continue;
+    }
+
+    // 4c. AI/流媒体等地区敏感组：保持其地区列表，只清理伪节点
+    if (SENSITIVE_SERVICE_REGEX.test(group.name)) {
+      if (Array.isArray(group.proxies)) {
+        group.proxies = uniqueStrings(
+          group.proxies.filter((name) => !INVALID_NODE_REGEX.test(name)),
+        );
+      }
+      continue;
+    }
+
+    // 4d. 地区分组（如 🇭🇰 香港 / 🇺🇸 美国）：在组内自身节点池里自动选最快
+    if (REGION_GROUP_REGEX.test(group.name)) {
+      if (AUTO_OPTIMIZE_REGION_GROUPS) {
+        cleanGroupMembers(group);
+        const hasTargets =
+          (Array.isArray(group.proxies) && group.proxies.length > 0) ||
+          (Array.isArray(group.use) && group.use.length > 0) ||
+          group['include-all'] ||
+          group['include-all-proxies'];
+        if (hasTargets) {
+          group.type = 'url-test';
+          tuneAutoGroupProps(group);
+        }
+      }
+      continue;
+    }
+
+    // 4e. 其余通用代理分组（如「🚀 节点选择」「🐟 漏网之鱼」「🌍 国外媒体」等）：
+    //     只保留「⚡ 自动最低延迟」作为唯一出口，彻底防止历史 selected 写回旧节点
+    if (STRICT_AUTO_WRAPPER) {
+      group.proxies = [AUTO_GROUP_NAME];
+      delete group.use;
+      delete group['include-all'];
+      delete group['include-all-proxies'];
+      delete group['include-all-providers'];
+      delete group.filter;
+      delete group['exclude-filter'];
+      delete group['exclude-type'];
+    } else if (Array.isArray(group.proxies)) {
+      const filtered = group.proxies.filter(
+        (name) => name !== AUTO_GROUP_NAME && !INVALID_NODE_REGEX.test(name),
+      );
+      group.proxies = uniqueStrings([AUTO_GROUP_NAME, ...filtered]);
+    }
+  }
+
+  config['proxy-groups'] = groups;
+
+  if (!Array.isArray(config.rules) || config.rules.length === 0) {
+    config.rules = [`MATCH,${mainGroupName || AUTO_GROUP_NAME}`];
+  }
+
+  return config;
+}
