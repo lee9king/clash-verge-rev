@@ -1,11 +1,11 @@
 // Clash Verge Rev 全局扩展脚本（优化版）
-// 1. 若订阅使用 proxy-providers，设置 40 分钟 (2400s) 更新一次 + 1 分钟健康检查
+// 1. 若订阅使用 proxy-providers，设置 40 分钟 (2400s) 更新一次 + 10 分钟健康检查
 // 2. 创建「⚡ 自动最低延迟」组：每 60s 非懒惰测速、校验 HTTP 204、1 次失败即剔除、20ms 容差防抖动
 // 3. 通用代理选择组统一收口到「⚡ 自动最低延迟」，彻底摆脱历史 selected / fixed 锁死
 // 4. 地区分组（香港/日本/美国等）原地转为按各自节点自动测速；直连/拦截/AI 流媒体分组保持规则域安全
 
 const SUB_UPDATE_INTERVAL_SECONDS = 40 * 60; // proxy-provider 更新间隔：40 分钟
-const HEALTH_CHECK_INTERVAL_SECONDS = 60;    // 自测间隔：1 分钟
+const HEALTH_CHECK_INTERVAL_SECONDS = 600;   // 自测间隔：10 分钟
 const TEST_URL = 'https://www.gstatic.com/generate_204';
 const EXPECTED_STATUS = '204';               // 防止失效节点返回 200/302/403 假低延迟
 const TEST_TIMEOUT_MS = 4000;
