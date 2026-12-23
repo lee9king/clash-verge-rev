@@ -1,7 +1,8 @@
 // Clash Verge Rev 全局扩展脚本（优化版）
 // 1. 若订阅使用 proxy-providers，设置 40 分钟 (2400s) 更新一次 + 10 分钟健康检查
-// 2. 创建「⚡ 自动最低延迟」组：每 60s 非懒惰测速、校验 HTTP 204、1 次失败即剔除、20ms 容差防抖动
-// 3. 通用代理选择组统一收口到「⚡ 自动最低延迟」，彻底摆脱历史 selected / fixed 锁死
+// 2. 默认启用外部带宽优先选点：创建「⚡ 自动高带宽」(select) 与隔离测速组「🧪 带宽测速」(hidden select + 127.0.0.1:17899 监听器)，
+//    配合 bandwidth_select.py 按「带宽高优先、延迟低次之」自动切换；关闭开关后回退为 Mihomo 原生 url-test (10 分钟/204/20ms 容差)
+// 3. 通用代理选择组统一收口到主自动组，彻底摆脱历史 selected / fixed 锁死
 // 4. 地区分组（香港/日本/美国等）原地转为按各自节点自动测速；直连/拦截/AI 流媒体分组保持规则域安全
 
 const SUB_UPDATE_INTERVAL_SECONDS = 40 * 60; // proxy-provider 更新间隔：40 分钟
@@ -10,14 +11,24 @@ const TEST_URL = 'https://www.gstatic.com/generate_204';
 const EXPECTED_STATUS = '204';               // 防止失效节点返回 200/302/403 假低延迟
 const TEST_TIMEOUT_MS = 4000;
 const TOLERANCE_MS = 20;                     // 20ms 防抖动容差；想严格 1ms 也切可改为 0
-const MAX_FAILED_TIMES = 1;                  // 单次测速失败即切换，避免死节点多等 1 分钟
-const AUTO_GROUP_NAME = '⚡ 自动最低延迟';
+const MAX_FAILED_TIMES = 1;                  // 单次测速失败即切换，避免死节点等待下一轮
 
-// true：通用代理组（如「节点选择」「漏网之鱼」「Proxy」）仅指向「⚡ 自动最低延迟」，
+// true：主组设为 select，交给 bandwidth_select.py 按「带宽降序 -> 延迟升序」自动切换，
+//       并新增隐藏测速组 + 本地 127.0.0.1:17899 监听器实现零干扰隔离测速
+// false：回退为 Mihomo 原生 url-test（仅测 RTT 延迟，不测带宽）
+const ENABLE_EXTERNAL_BANDWIDTH_SELECT = true;
+const AUTO_GROUP_NAME = ENABLE_EXTERNAL_BANDWIDTH_SELECT
+  ? '⚡ 自动高带宽'
+  : '⚡ 自动最低延迟';
+const BANDWIDTH_PROBE_GROUP_NAME = '🧪 带宽测速';
+const BANDWIDTH_PROBE_LISTENER_NAME = 'bandwidth-probe';
+const BANDWIDTH_PROBE_PORT = 17899;
+
+// true：通用代理组（如「节点选择」「漏网之鱼」「Proxy」）仅指向主自动组，
 //       彻底防止 Clash Verge Rev 启动/重载时将历史节点 fixed 写回（推荐保持 true）
 const STRICT_AUTO_WRAPPER = true;
 
-// true：把地区分组（如「🇭🇰 香港」「🇺🇸 美国」）也转为组内 1 分钟自动选最低延迟
+// true：把地区分组（如「🇭🇰 香港」「🇺🇸 美国」）也转为组内 10 分钟自动测延迟
 const AUTO_OPTIMIZE_REGION_GROUPS = true;
 
 const BUILTIN_POLICIES = new Set([
@@ -122,7 +133,7 @@ function main(config, profileName) {
     return config;
   }
 
-  // 1. 处理 proxy-providers：40 分钟拉取更新 + 1 分钟健康检查
+  // 1. 处理 proxy-providers：40 分钟拉取更新 + 10 分钟健康检查
   const providers =
     config['proxy-providers'] && typeof config['proxy-providers'] === 'object'
       ? config['proxy-providers']
@@ -174,18 +185,23 @@ function main(config, profileName) {
     : [];
   const mainGroupName = findMainGroupName(groups, config.rules);
 
-  // 3. 创建/更新「⚡ 自动最低延迟」组
-  const autoGroup = {
-    name: AUTO_GROUP_NAME,
-    type: 'url-test',
-    url: TEST_URL,
-    'expected-status': EXPECTED_STATUS,
-    interval: HEALTH_CHECK_INTERVAL_SECONDS,
-    tolerance: TOLERANCE_MS,
-    timeout: TEST_TIMEOUT_MS,
-    lazy: false,
-    'max-failed-times': MAX_FAILED_TIMES,
-  };
+  // 3. 创建/更新主自动组（外部带宽优先 select 或原生 url-test）
+  const autoGroup = ENABLE_EXTERNAL_BANDWIDTH_SELECT
+    ? {
+        name: AUTO_GROUP_NAME,
+        type: 'select',
+      }
+    : {
+        name: AUTO_GROUP_NAME,
+        type: 'url-test',
+        url: TEST_URL,
+        'expected-status': EXPECTED_STATUS,
+        interval: HEALTH_CHECK_INTERVAL_SECONDS,
+        tolerance: TOLERANCE_MS,
+        timeout: TEST_TIMEOUT_MS,
+        lazy: false,
+        'max-failed-times': MAX_FAILED_TIMES,
+      };
   if (validProxyNames.length > 0) {
     autoGroup.proxies = [...validProxyNames];
   }
@@ -195,10 +211,7 @@ function main(config, profileName) {
 
   const existingAutoIdx = groups.findIndex((g) => g.name === AUTO_GROUP_NAME);
   if (existingAutoIdx >= 0) {
-    groups[existingAutoIdx] = {
-      ...groups[existingAutoIdx],
-      ...autoGroup,
-    };
+    groups[existingAutoIdx] = autoGroup;
   } else {
     const mainIdx = mainGroupName
       ? groups.findIndex((g) => g.name === mainGroupName)
@@ -210,13 +223,54 @@ function main(config, profileName) {
     }
   }
 
+  // 3b. 外部带宽测速专用隔离组与本地 HTTP 监听器，避免测速影响日常流量
+  if (ENABLE_EXTERNAL_BANDWIDTH_SELECT) {
+    const probeGroup = {
+      name: BANDWIDTH_PROBE_GROUP_NAME,
+      type: 'select',
+      hidden: true,
+    };
+    if (validProxyNames.length > 0) {
+      probeGroup.proxies = [...validProxyNames];
+    }
+    if (providerNames.length > 0) {
+      probeGroup.use = [...providerNames];
+    }
+    const existingProbeIdx = groups.findIndex(
+      (g) => g.name === BANDWIDTH_PROBE_GROUP_NAME,
+    );
+    if (existingProbeIdx >= 0) {
+      groups[existingProbeIdx] = probeGroup;
+    } else {
+      groups.push(probeGroup);
+    }
+
+    const existingListeners = Array.isArray(config.listeners)
+      ? config.listeners.filter(
+          (l) => l && typeof l === 'object' && l.name !== BANDWIDTH_PROBE_LISTENER_NAME,
+        )
+      : [];
+    existingListeners.push({
+      name: BANDWIDTH_PROBE_LISTENER_NAME,
+      type: 'http',
+      port: BANDWIDTH_PROBE_PORT,
+      listen: '127.0.0.1',
+      proxy: BANDWIDTH_PROBE_GROUP_NAME,
+    });
+    config.listeners = existingListeners;
+  }
+
   // 4. 按分组职责分类优化
   for (const group of groups) {
-    if (group.name === AUTO_GROUP_NAME || group.name === 'GLOBAL') {
+    if (
+      group.name === AUTO_GROUP_NAME ||
+      group.name === BANDWIDTH_PROBE_GROUP_NAME ||
+      group.name === 'GLOBAL'
+    ) {
       continue;
     }
 
-    // 4a. 已有 url-test / fallback 组：统一升级为 1 分钟非懒惰 + 204 校验
+    // 4a. 已有 url-test / fallback 组：统一升级为 10 分钟非懒惰 + 204 校验
     if (group.type === 'url-test' || group.type === 'fallback') {
       tuneAutoGroupProps(group);
       cleanGroupMembers(group);
@@ -261,7 +315,7 @@ function main(config, profileName) {
     }
 
     // 4e. 其余通用代理分组（如「🚀 节点选择」「🐟 漏网之鱼」「🌍 国外媒体」等）：
-    //     只保留「⚡ 自动最低延迟」作为唯一出口，彻底防止历史 selected 写回旧节点
+    //     只保留主自动组作为唯一出口，彻底防止历史 selected 写回旧节点
     if (STRICT_AUTO_WRAPPER) {
       group.proxies = [AUTO_GROUP_NAME];
       delete group.use;
