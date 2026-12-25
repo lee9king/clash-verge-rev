@@ -1,9 +1,6 @@
-// Clash Verge Rev 全局扩展脚本（优化版）
-// 1. 若订阅使用 proxy-providers，设置 40 分钟 (2400s) 更新一次 + 10 分钟健康检查
-// 2. 默认启用外部带宽优先选点：创建「⚡ 自动高带宽」(select) 与隔离测速组「🧪 带宽测速」(hidden select + 127.0.0.1:17899 监听器)，
-//    配合 bandwidth_select.py 按「带宽高优先、延迟低次之」自动切换；关闭开关后回退为 Mihomo 原生 url-test (10 分钟/204/20ms 容差)
-// 3. 通用代理选择组统一收口到主自动组，彻底摆脱历史 selected / fixed 锁死
-// 4. 地区分组（香港/日本/美国等）原地转为按各自节点自动测速；直连/拦截/AI 流媒体分组保持规则域安全
+// Global profile extension for Clash Verge Rev.
+// External mode requires bandwidth_select.py and the desktop app's local HTTP controller.
+// The wrapper constrains its own members only. The app can still restore a saved main selection.
 
 const SUB_UPDATE_INTERVAL_SECONDS = 40 * 60; // proxy-provider 更新间隔：40 分钟
 const HEALTH_CHECK_INTERVAL_SECONDS = 600;   // 自测间隔：10 分钟
@@ -13,9 +10,7 @@ const TEST_TIMEOUT_MS = 4000;
 const TOLERANCE_MS = 20;                     // 20ms 防抖动容差；想严格 1ms 也切可改为 0
 const MAX_FAILED_TIMES = 1;                  // 单次测速失败即切换，避免死节点等待下一轮
 
-// true：主组设为 select，交给 bandwidth_select.py 按「带宽降序 -> 延迟升序」自动切换，
-//       并新增隐藏测速组 + 本地 127.0.0.1:17899 监听器实现零干扰隔离测速
-// false：回退为 Mihomo 原生 url-test（仅测 RTT 延迟，不测带宽）
+// Disable for native latency-only selection without the external process.
 const ENABLE_EXTERNAL_BANDWIDTH_SELECT = true;
 const AUTO_GROUP_NAME = ENABLE_EXTERNAL_BANDWIDTH_SELECT
   ? '⚡ 自动高带宽'
@@ -24,8 +19,6 @@ const BANDWIDTH_PROBE_GROUP_NAME = '🧪 带宽测速';
 const BANDWIDTH_PROBE_LISTENER_NAME = 'bandwidth-probe';
 const BANDWIDTH_PROBE_PORT = 17899;
 
-// true：通用代理组（如「节点选择」「漏网之鱼」「Proxy」）仅指向主自动组，
-//       彻底防止 Clash Verge Rev 启动/重载时将历史节点 fixed 写回（推荐保持 true）
 const STRICT_AUTO_WRAPPER = true;
 
 // true：把地区分组（如「🇭🇰 香港」「🇺🇸 美国」）也转为组内 10 分钟自动测延迟
@@ -43,13 +36,12 @@ const BUILTIN_POLICIES = new Set([
 const INVALID_NODE_REGEX =
   /剩余流量|距离下次|套餐到期|过期时间|到期时间|重置时间|官方网址|官网|网址|邀请|电报|群组|公告|客服|维护|失联|不可用|Traffic|Expire|Reset|Website/i;
 
-// 地区分组识别：只允许在自身节点池内测速，不混入其它地区节点
+// Match codes next to emoji, digits or CJK, never inside words like "Auto" or "Routing".
 const REGION_GROUP_REGEX =
-  /香港|HK|Hong\s*Kong|台湾|TW|Taiwan|日本|JP|Japan|新加坡|SG|Singapore|狮城|美国|US|America|States|韩国|KR|Korea|英国|UK|德国|DE|法国|FR|加拿大|CA|澳洲|澳大利亚|AU|俄|RU|印度|IN|土耳其|TR|阿根廷|AR|马来|MY|泰国|TH|越南|VN|欧洲|美洲|亚太/i;
+  /香港|台湾|日本|新加坡|狮城|美国|韩国|英国|德国|法国|加拿大|澳洲|澳大利亚|俄|印度|土耳其|阿根廷|马来|泰国|越南|欧洲|美洲|亚太|(?:^|[^a-z])(?:HK|TW|JP|SG|US|USA|KR|UK|GB|DE|FR|CA|AU|RU|IN|TR|AR|MY|TH|VN|Hong\s*Kong|Taiwan|Japan|Singapore|America|United States|Korea|United Kingdom|Germany|France|Canada|Australia|Russia|India|Turkey|Argentina|Malaysia|Thailand|Vietnam)(?:$|[^a-z])/i;
 
-// AI 与流媒体等对出口地区敏感的分组：保持原有候选范围，不强行注入全节点
 const SENSITIVE_SERVICE_REGEX =
-  /OpenAI|ChatGPT|GPT|Claude|Gemini|Copilot|AI|Netflix|Disney|Hulu|HBO|TikTok|Spotify|Emby|Bilibili|Bahamut|动画疯/i;
+  /OpenAI|ChatGPT|GPT|Claude|Gemini|Copilot|(?:^|[^a-z])AI(?:$|[^a-z])|Netflix|Disney|Hulu|HBO|TikTok|Spotify|Emby|Bilibili|Bahamut|动画疯/i;
 
 function isValidProxyName(name) {
   return (
@@ -77,7 +69,7 @@ function tuneAutoGroupProps(group) {
   group['expected-status'] = EXPECTED_STATUS;
   group.interval = HEALTH_CHECK_INTERVAL_SECONDS;
   group.timeout = TEST_TIMEOUT_MS;
-  group.lazy = false;
+  group.lazy = true;
   group['max-failed-times'] = MAX_FAILED_TIMES;
   if (group.type === 'url-test') {
     group.tolerance = TOLERANCE_MS;
@@ -156,7 +148,7 @@ function main(config, profileName) {
         'expected-status': EXPECTED_STATUS,
         interval: HEALTH_CHECK_INTERVAL_SECONDS,
         timeout: TEST_TIMEOUT_MS,
-        lazy: false,
+        lazy: true,
       };
     }
   }
@@ -199,7 +191,7 @@ function main(config, profileName) {
         interval: HEALTH_CHECK_INTERVAL_SECONDS,
         tolerance: TOLERANCE_MS,
         timeout: TEST_TIMEOUT_MS,
-        lazy: false,
+        lazy: true,
         'max-failed-times': MAX_FAILED_TIMES,
       };
   if (validProxyNames.length > 0) {
@@ -270,7 +262,7 @@ function main(config, profileName) {
       continue;
     }
 
-    // 4a. 已有 url-test / fallback 组：统一升级为 10 分钟非懒惰 + 204 校验
+    // Avoid background checks for idle groups.
     if (group.type === 'url-test' || group.type === 'fallback') {
       tuneAutoGroupProps(group);
       cleanGroupMembers(group);
@@ -305,7 +297,8 @@ function main(config, profileName) {
           (Array.isArray(group.proxies) && group.proxies.length > 0) ||
           (Array.isArray(group.use) && group.use.length > 0) ||
           group['include-all'] ||
-          group['include-all-proxies'];
+          group['include-all-proxies'] ||
+          group['include-all-providers'];
         if (hasTargets) {
           group.type = 'url-test';
           tuneAutoGroupProps(group);
@@ -314,8 +307,6 @@ function main(config, profileName) {
       continue;
     }
 
-    // 4e. 其余通用代理分组（如「🚀 节点选择」「🐟 漏网之鱼」「🌍 国外媒体」等）：
-    //     只保留主自动组作为唯一出口，彻底防止历史 selected 写回旧节点
     if (STRICT_AUTO_WRAPPER) {
       group.proxies = [AUTO_GROUP_NAME];
       delete group.use;
